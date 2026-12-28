@@ -241,9 +241,9 @@ func runSkillHarness(
 	}
 
 	if result.Result != nil && result.Result.IsError {
-		logger.Error("skill harness returned error", "task_id", taskID, "result", result.Result.Result)
+		logger.Error("skill harness returned error", "task_id", taskID, "result", resultErrorText(result.Result))
 		tl.Log(v1.TaskLogCategory_TASK_LOG_CATEGORY_SYSTEM, v1.TaskLogLevel_TASK_LOG_LEVEL_WARN,
-			"Skill harness error: "+result.Result.Result, nil)
+			"Skill harness error: "+resultErrorText(result.Result), nil)
 
 		return
 	}

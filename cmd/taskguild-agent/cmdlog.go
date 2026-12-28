@@ -9,26 +9,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	claudeagent "github.com/kazz187/claude-agent-sdk-go"
 )
-
-// userInputMsg mirrors the SDK's internal userInputMessage for sending
-// the initial prompt via the control protocol.
-type userInputMsg struct {
-	Type      string        `json:"type"`
-	Message   userInputBody `json:"message"`
-	SessionID string        `json:"sessionId"`
-}
-
-type userInputBody struct {
-	Role    string `json:"role"`
-	Content any    `json:"content"` // string or []map[string]any for image content blocks
-}
 
 // turnLog writes log entries to a single file per turn in real-time.
 // Each method appends to the file immediately so that partial logs
@@ -239,185 +225,193 @@ func (tl *turnLog) LogResult(result *claudeagent.ResultMessage, queryErr error) 
 	tl.writeLocked(sb.String())
 }
 
+// runSettleTime is how long to keep reading after the run is over. The CLI
+// normally exits well within it; it does not while a background shell command
+// (e.g. a dev server) is still running, which must not hold up the task.
+const runSettleTime = time.Second
+
 // runQuerySyncWithLog executes a synchronous SDK query and logs the CLI
 // command arguments, stdin message, each received message, and the final
 // result to a single file per turn in real-time.
+//
+// With hooks or CanUseTool set, it also waits for background sub-agents and the
+// turns Claude runs when they finish.
 func runQuerySyncWithLog(
 	ctx context.Context,
 	prompt any, // string or []map[string]any for image content blocks
 	options *claudeagent.ClaudeAgentOptions,
 	workDir, projectID, taskID, label string,
 ) (*claudeagent.QueryResult, error) {
-	opts := claudeagent.ClaudeAgentOptions{}
-	if options != nil {
-		opts = *options
-	}
-
 	tl := newTurnLog(workDir, projectID, taskID, label)
 	defer tl.Close()
 
-	// Configure permission prompt tool name (matching RunQuery behavior).
-	if opts.CanUseTool != nil {
-		if opts.PermissionPromptToolName != "" {
-			return nil, errors.New("CanUseTool callback cannot be used with PermissionPromptToolName")
-		}
-
-		opts.PermissionPromptToolName = "stdio"
+	message := map[string]any{
+		"type":               "user",
+		"message":            map[string]any{"role": "user", "content": prompt},
+		"parent_tool_use_id": nil,
+		"session_id":         "default",
 	}
 
-	// Create a cancellable context for the subprocess so we can terminate
-	// it promptly once the ResultMessage has been received.
-	transportCtx, transportCancel := context.WithCancel(ctx)
-	defer transportCancel()
+	data, err := json.Marshal(message)
+	if err != nil {
+		return nil, fmt.Errorf("marshal prompt: %w", err)
+	}
 
-	// Create and connect the subprocess transport.
-	transport := claudeagent.NewSubprocessTransport("", opts)
-	if err := transport.Connect(transportCtx); err != nil {
+	client := claudeagent.NewClaudeSDKClient(options)
+	if err = client.Connect(ctx); err != nil {
+		tl.LogResult(nil, err)
 		return nil, err
 	}
-	defer transport.Close()
 
-	// Log command args.
-	if args := transport.CommandArgs(); args != nil {
+	defer func() {
+		if closeErr := client.Close(); closeErr != nil {
+			slog.Warn("failed to close claude client", "error", closeErr)
+		}
+	}()
+
+	if args := client.CommandArgs(); args != nil {
 		tl.LogCommandArgs(args)
 		slog.Debug("claude CLI command", "args", strings.Join(args, " "))
 	}
 
-	// Calculate initialize timeout (matching RunQuery behavior).
-	initTimeout := 60 * time.Second
-
-	if timeoutStr := os.Getenv("CLAUDE_CODE_INIT_TIMEOUT"); timeoutStr != "" {
-		if ms, err := strconv.ParseInt(timeoutStr, 10, 64); err == nil {
-			initTimeout = time.Duration(ms) * time.Millisecond
-		}
-	}
-
-	// Create the query handler.
-	query := claudeagent.NewQuery(transport, true, claudeagent.QueryOptions{
-		CanUseTool:        opts.CanUseTool,
-		Hooks:             opts.Hooks,
-		Agents:            opts.Agents,
-		InitializeTimeout: initTimeout,
-	})
-
-	if err := query.Start(ctx); err != nil {
-		return nil, err
-	}
-	defer query.Close()
-
-	if _, err := query.Initialize(); err != nil {
-		return nil, err
-	}
-
-	// Send the user message via stdin.
-	msg := userInputMsg{
-		Type: "user",
-		Message: userInputBody{
-			Role:    "user",
-			Content: prompt,
-		},
-		SessionID: "default",
-	}
-
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := transport.Write(ctx, string(data)+"\n"); err != nil {
-		return nil, err
-	}
-
 	tl.LogStdinMessage(data)
 
-	// Handle stdin closure.
-	hasHooks := len(opts.Hooks) > 0
+	prompts := make(chan map[string]any, 1)
+	prompts <- message
 
-	hasCanUseTool := opts.CanUseTool != nil
-	if !hasHooks && !hasCanUseTool {
-		// No control protocol needed after sending the message.
-		transport.EndInput()
-	}
-	// For hooks/CanUseTool cases, EndInput is called when we receive
-	// the ResultMessage below (stdin stays open for the control protocol).
+	close(prompts)
 
-	// Read and collect messages.
-	rawMsgChan := query.ReceiveMessages()
-	queryErrChan := query.Errors()
+	// SendQueryStream returns once the run is over and stdin is closed. Until
+	// then the CLI can ask hooks and CanUseTool, however long they take.
+	runEnded := make(chan error, 1)
 
-	result := &claudeagent.QueryResult{
-		Messages: make([]claudeagent.Message, 0),
-	}
+	go func() { runEnded <- client.SendQueryStream(ctx, prompts) }()
 
-	stdinClosed := !hasHooks && !hasCanUseTool
+	msgs, errs := client.ReceiveMessages(ctx)
+	result, err := collectRun(ctx, msgs, errs, runEnded, tl.LogMessage)
+	tl.LogResult(result.Result, err)
+
+	return result, err
+}
+
+// collectRun reads messages until the CLI exits, or until runSettleTime after
+// the run ended with a result. The returned QueryResult is never nil.
+//
+// Once a result has arrived the error is nil unless ctx is done: a failed run is
+// reported by ResultMessage.IsError.
+func collectRun(
+	ctx context.Context,
+	msgs <-chan claudeagent.Message,
+	errs <-chan error,
+	runEnded <-chan error,
+	onMessage func(claudeagent.Message),
+) (*claudeagent.QueryResult, error) {
+	var (
+		messages = make([]claudeagent.Message, 0)
+		results  []*claudeagent.ResultMessage
+		ended    bool
+		settled  <-chan time.Time
+	)
 
 	for {
 		select {
 		case <-ctx.Done():
-			tl.LogResult(result.Result, ctx.Err())
-			return result, ctx.Err()
-		case err, ok := <-queryErrChan:
-			if ok && err != nil {
-				// Exit code 0 is normal termination.
-				pe := &claudeagent.ProcessError{}
-				if errors.As(err, &pe) {
-					tl.LogResult(result.Result, nil)
-					return result, nil
-				}
+			return newRunResult(messages, results), ctx.Err()
+		case <-settled:
+			return newRunResult(messages, results), nil
+		case err := <-runEnded:
+			runEnded = nil
+			ended = true
 
-				tl.LogResult(result.Result, err)
-
-				return result, err
-			}
-		case rawMsg, ok := <-rawMsgChan:
-			if !ok {
-				tl.LogResult(result.Result, nil)
-				return result, nil
-			}
-
-			parsed, err := claudeagent.ParseMessage(rawMsg)
 			if err != nil {
-				// MessageParseError is non-fatal.
-				messageParseError := &claudeagent.MessageParseError{}
-				if errors.As(err, &messageParseError) {
-					continue
-				}
-
-				tl.LogResult(result.Result, err)
-
-				return result, err
+				// The reader reports why the CLI went away.
+				slog.Debug("sending the prompt ended with an error", "error", err)
+			}
+		case msg, ok := <-msgs:
+			if !ok {
+				return newRunResult(messages, results), runError(ctx, errs, len(results) > 0)
 			}
 
-			if parsed == nil {
-				continue
-			}
+			messages = append(messages, msg)
+			onMessage(msg)
 
-			result.Messages = append(result.Messages, parsed)
-			tl.LogMessage(parsed)
-
-			if rm, ok := parsed.(*claudeagent.ResultMessage); ok {
-				result.Result = rm
-
-				slog.Info("ResultMessage received, starting cleanup")
-				// Close stdin to signal CLI that no more input is coming.
-				if !stdinClosed {
-					transport.EndInput()
-
-					stdinClosed = true
-				}
-				// Cancel the transport context so exec.CommandContext's
-				// internal watchCtx goroutine sends to ctxResult,
-				// which cmd.Wait() reads before returning. Without
-				// this, cmd.Wait() blocks on <-c.ctxResult forever.
-				transportCancel()
-				// Close the transport: closes pipes (unblocking the
-				// ReadMessages scanner), kills the process group, and
-				// waits for the process to exit via cmd.Wait().
-				transport.Close()
-				tl.LogResult(result.Result, nil)
-
-				return result, nil
+			if rm, ok := msg.(*claudeagent.ResultMessage); ok {
+				results = append(results, rm)
+				settled = nil
 			}
 		}
+
+		if ended && len(results) > 0 && settled == nil {
+			settled = time.After(runSettleTime)
+		}
 	}
+}
+
+// runError returns the error the CLI ended with, once its messages are read.
+func runError(ctx context.Context, errs <-chan error, hasResult bool) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	var parseErr *claudeagent.MessageParseError
+
+	err := <-errs
+	if err == nil || errors.As(err, &parseErr) {
+		return nil
+	}
+
+	if hasResult {
+		// Expected after a result with IsError: the CLI then exits non-zero.
+		slog.Debug("claude CLI ended with an error after its result", "error", err)
+		return nil
+	}
+
+	return err
+}
+
+// newRunResult builds the QueryResult of a run. Turns that Claude ran for
+// finished background sub-agents have results of their own; their texts are
+// joined, so that directives such as NEXT_STATUS count whichever turn has them.
+func newRunResult(messages []claudeagent.Message, results []*claudeagent.ResultMessage) *claudeagent.QueryResult {
+	run := &claudeagent.QueryResult{Messages: messages}
+	if len(results) == 0 {
+		return run
+	}
+
+	last := *results[len(results)-1]
+	run.Result = &last
+
+	if last.IsError {
+		return run
+	}
+
+	var texts []string
+
+	for _, rm := range results {
+		if !rm.IsError && rm.Result != "" {
+			texts = append(texts, rm.Result)
+		}
+	}
+
+	last.Result = strings.Join(texts, "\n\n")
+
+	return run
+}
+
+// resultErrorText returns the most informative text of a result with IsError.
+// Some failures, such as error_max_turns, only fill Errors.
+func resultErrorText(rm *claudeagent.ResultMessage) string {
+	if rm.Result != "" {
+		return rm.Result
+	}
+
+	if len(rm.Errors) > 0 {
+		return strings.Join(rm.Errors, "; ")
+	}
+
+	if rm.Subtype != "" {
+		return "Claude returned an error: " + rm.Subtype
+	}
+
+	return "Claude returned an error"
 }
