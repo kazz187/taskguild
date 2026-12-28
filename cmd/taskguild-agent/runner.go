@@ -21,15 +21,6 @@ import (
 	"github.com/kazz187/taskguild/proto/gen/go/taskguild/v1/taskguildv1connect"
 )
 
-func init() {
-	// The SDK closes stdin after this timeout, breaking the control protocol
-	// (permission responses can no longer be sent to Claude CLI).
-	// Set to 30 days so user input waits are effectively unlimited.
-	if os.Getenv("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT") == "" {
-		os.Setenv("CLAUDE_CODE_STREAM_CLOSE_TIMEOUT", "2592000000") // 30 days in ms
-	}
-}
-
 const (
 	maxConsecutiveErrors = 5
 	initialBackoff       = 5 * time.Second
@@ -340,10 +331,7 @@ func runTask(
 		} else if result.Result != nil && result.Result.IsError {
 			isError = true
 
-			errMsg = result.Result.Result
-			if errMsg == "" {
-				errMsg = "Claude returned an error"
-			}
+			errMsg = resultErrorText(result.Result)
 		}
 
 		if isError {
@@ -795,12 +783,20 @@ func resolveSession(metadata map[string]string) string {
 	return ""
 }
 
-// extractSessionIDFromMessages scans intermediate messages (StreamEvent,
-// RateLimitEvent, etc.) in reverse for a session_id. Used as fallback when
+// extractSessionIDFromMessages scans intermediate messages (AssistantMessage,
+// the init SystemMessage, etc.) in reverse for a session_id. Used as fallback when
 // ResultMessage is not available (e.g., user-stopped turn).
 func extractSessionIDFromMessages(messages []claudeagent.Message) string {
 	for i := len(messages) - 1; i >= 0; i-- {
 		switch m := messages[i].(type) {
+		case *claudeagent.AssistantMessage:
+			if m.SessionID != "" {
+				return m.SessionID
+			}
+		case *claudeagent.SystemMessage:
+			if id, ok := m.Data["session_id"].(string); ok && id != "" {
+				return id
+			}
 		case *claudeagent.StreamEvent:
 			if m.SessionID != "" {
 				return m.SessionID

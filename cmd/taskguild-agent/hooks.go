@@ -135,10 +135,10 @@ func executeHooks(ctx context.Context, taskID string, trigger string, metadata m
 		}
 
 		if result.Result != nil && result.Result.IsError {
-			logger.Error("hook returned error", "name", h.Name, "result", result.Result.Result)
+			logger.Error("hook returned error", "name", h.Name, "result", resultErrorText(result.Result))
 
 			if tl != nil {
-				resultPreview := truncateText(result.Result.Result, 200)
+				resultPreview := truncateText(resultErrorText(result.Result), 200)
 				tl.Log(v1.TaskLogCategory_TASK_LOG_CATEGORY_HOOK, v1.TaskLogLevel_TASK_LOG_LEVEL_WARN,
 					fmt.Sprintf("Hook returned error: %s: %s", h.Name, resultPreview), nil)
 			}
