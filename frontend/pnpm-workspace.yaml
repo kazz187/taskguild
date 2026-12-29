@@ -1,0 +1,6 @@
+# Dependencies whose build scripts may run. pnpm 11+ fails the install when a
+# package has a build script and is not listed here.
+allowBuilds:
+  esbuild: true
+  sharp: true
+  workerd: true
