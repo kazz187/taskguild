@@ -1,6 +1,6 @@
 module github.com/kazz187/taskguild
 
-go 1.27.0
+go 1.27.5
 
 // 脆弱性対応: MPTCP (Multipath TCP) を切る。Go 1.24 からリスナーは既定で MPTCP を使う (multipathtcp=2)。
 // go.mod の godebug はこのモジュールの main パッケージ (taskguild-server・taskguild-agent) の既定値になるので、
